@@ -1,0 +1,2 @@
+policy,lanes,knows_duration,count,mean_wait,max_wait,finish,throughput,wait_p50,wait_p95,wait_p99,latency_p50,latency_p95,latency_p99,util_1,util_2,util_3,util_4
+shared,4,False,72,1.5138888888888888,4,80,0.9,1,4,4,4,8,9,0.7,0.7375,0.65,0.5875

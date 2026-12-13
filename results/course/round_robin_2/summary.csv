@@ -1,0 +1,2 @@
+policy,lanes,knows_duration,count,mean_wait,max_wait,finish,throughput,wait_p50,wait_p95,wait_p99,latency_p50,latency_p95,latency_p99,util_1,util_2
+round_robin,2,False,72,15.51388888888889,32,108,0.6666666666666666,16,29,32,18,32,35,0.9814814814814815,1.0

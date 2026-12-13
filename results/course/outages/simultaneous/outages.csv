@@ -1,0 +1,4 @@
+lane,start,end,continuing,idle_start,idle_end,wait_at_start,wait_at_end,increase,wait_final
+1,16,22,B012,19,22,34,85,51,280
+2,16,22,,16,22,34,85,51,280
+3,16,22,B014,18,22,34,85,51,280
