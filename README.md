@@ -49,6 +49,7 @@ B5,4,2
 ```powershell
 python -m scripts.generate
 python -m bagsim course
+python -m scripts.figures
 python -m bagsim run examples/bags.csv --lanes 3 --outage 16 6 0 --out output/together
 python -m bagsim run examples/bags.csv --lanes 3 --outage 16 6 6 --out output/staggered
 python -m scripts.generate --profile mixed --count 10000 --seed 42 --rate 1.6 --out output/jobs.csv
@@ -57,7 +58,7 @@ python -m scripts.compare
 python -m scripts.benchmark
 ```
 
-无参数的生成脚本从原题公式重建 [small.csv](examples/small.csv) 和 [bags.csv](examples/bags.csv)。`course` 在 `results/course` 下重建报告，可用 `--out` 指定其他目录。重复运行会覆盖同名导出文件，建议用独立目录保留每组实验。
+无参数的生成脚本从原题公式重建 [small.csv](examples/small.csv) 和 [bags.csv](examples/bags.csv)。`course` 在 `results/course` 下重建报告，可用 `--out` 指定其他目录。`scripts.figures` 读取这些结果，在 `results/figures` 下绘制实验报告中的图。重复运行会覆盖同名导出文件，建议用独立目录保留每组实验。
 
 |文件|可复核内容|
 |---|---|
