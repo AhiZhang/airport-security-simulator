@@ -1,0 +1,99 @@
+﻿机场行李安检排队仿真与通道配置
+2026 年秋季大作业    题目 4
+
+一、打开提交材料
+
+请先完整解压 ZIP，保留文件夹结构。顶层为答辩 PPT、实验报告（Word 和 PDF）和本说明。
+BagSim 文件夹包含 Python 源代码、依赖配置、测试、数据和实际实验结果。
+可直接查看已有结果，无需安装 Python。运行程序前请在 BagSim 文件夹内打开终端。
+以下为 Windows PowerShell 命令。建议使用 64 位 Python 3.11 或更高版本。
+本次验证使用 Windows 11、CPython 3.13.12。
+
+二、无第三方依赖的快速核验
+
+在含有 pyproject.toml 的 BagSim 文件夹内执行以下两行。
+
+python -m bagsim run examples/small.csv --lanes 2 --policy shared --out output/shared
+python -m bagsim run examples/small.csv --lanes 2 --policy round_robin --out output/fixed
+
+依次核对平均等待 mean_wait、最长等待 max_wait、最后完成时刻 finish。
+共享队列应为 0.8、2、7。固定分流应为 1.2、3、9。
+每个输出目录的 services.csv 保存逐件记录，queue.csv 保存事件时刻的队长，
+summary.csv 保存各项指标，outages.csv 保存停用窗口详情。
+
+三、完整安装与 GUI 启动
+
+使用联网环境安装依赖。环境安装完毕后即可离线运行，无需激活脚本。
+
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[gui,reports,dev,bench]"
+.\.venv\Scripts\python.exe -m bagsim gui
+
+如果系统使用 py 启动器，可用 py -3 代替上述第一行的 python。
+macOS 和 Linux 将 .\.venv\Scripts\python.exe 换为 .venv/bin/python。
+所有下方命令也在同一 BagSim 目录执行。
+
+所需依赖库已在 pyproject.toml 中声明，pip 会自动安装关联依赖。
+  Python 标准库    核心仿真、数据生成、CSV 读写、命令行及多策略对照
+  PySide6-Essentials >= 6.8, < 7    桌面界面，实测 6.12.1
+  matplotlib >= 3.8, < 4             离线绘制课程图，实测 3.10.9
+  pytest >= 8                        自动化测试，实测 9.1.1
+  ruff >= 0.9                        代码检查，实测 0.17.7
+  psutil >= 6                        Windows 基准内存统计，实测 7.2.2
+  setuptools >= 68                   安装时的构建依赖
+
+四、现场演示
+
+1. 在“文件”菜单选“打开小样例（5 件）”，设 2 条通道、共享队列、不停用，点击“运行”。
+   点击“播放”，在时刻 2 附近暂停，观察 B3 使用 2 号通道。换成固定分流后重新运行。
+2. 在“文件”菜单选“打开规模样例（72 件）”，再选“实验”菜单的“比较 1 至 4 条通道”。
+   两种策略均在 4 条通道时首次达到平均等待不超过 2 的要求。
+3. 设 3 条通道，选择共享队列、错峰停用，起点 16，时长 6，间隔 6。
+   点击“运行”，把滑块拖到时刻 17 附近，查看 B012 的状态。
+   再选“实验”菜单的“比较同时停用与错峰停用”。
+4. 导入自己的数据用“文件”菜单的“导入行李表”，格式见第五节。
+   “保存行李表”写入当前输入 CSV，“导出结果”保存计算结果或最近一次对比。
+   各组建议使用不同输出目录，防止覆盖已保存的实验。
+
+五、数据与实验复现
+
+examples/small.csv 为五件小样例，examples/bags.csv 为 72 件规模样例。
+UTF-8 CSV 的表头必须为 id,arrival,service。编号唯一且非空，到达时刻非负，
+服务时长为正整数。同一时刻的行李按输入行顺序入队。下列命令按需执行。
+
+重新生成课程样例，会重新写入 examples 下的两份 CSV
+.\.venv\Scripts\python.exe -m scripts.generate
+
+生成 1 万件随机任务，可将 mixed 换成 poisson 或 burst
+.\.venv\Scripts\python.exe -m scripts.generate --profile mixed --count 10000 --seed 42 --rate 1.6 --out output/jobs.csv
+
+重建课程图表、逐件结果、通道选择和停用对照
+.\.venv\Scripts\python.exe -m bagsim course --out output/course
+
+用上一步的结果画出报告中的图 1 至图 4
+.\.venv\Scripts\python.exe -m scripts.figures --source output/course --out output/figures
+
+运行独立弹性资源池实验
+.\.venv\Scripts\python.exe -m bagsim run examples/bags.csv --lanes 4 --elastic 1 2 --out output/elastic
+
+运行四策略、三种负载、三个种子的对比
+.\.venv\Scripts\python.exe -m scripts.compare --out output/strategies.csv
+
+复测 10 万件和 30 万件的速度与峰值内存，每组 3 次
+.\.venv\Scripts\python.exe -m scripts.benchmark --out output/benchmark.csv
+
+运行全部自动化测试
+.\.venv\Scripts\python.exe -m pytest -q
+
+六、文件索引
+
+bagsim/      核心、调度策略、指标统计、命令行和桌面界面源码
+scripts/     数据生成、对照实验与性能基准脚本
+tests/       pytest 测试用例
+examples/    课程数据文件
+results/     提交时的实验 CSV、阶梯图和甘特图
+docs/        需求清单、架构与复杂度分析、界面截图
+README.md    完整使用说明、实验设计和主要结果
+
+真实执行耗时与峰值内存受机器和环境影响。实验统计中的 throughput 表示每个仿真
+时间单位完成的任务数，性能基准中的 engine_jobs_per_second 表示每个真实秒处理的任务数。
