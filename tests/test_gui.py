@@ -41,7 +41,7 @@ def test_seek_pause_and_recalculate(window):
     window.policy.setCurrentIndex(1)
     window.apply_button.click()
     assert window.result == simulate(small(), 2, ROUND_ROBIN)
-    assert window.values[0].text() == "1.20"
+    assert "平均等待 1.20，" in window.stats.text()
     window.lanes.setText("1")
     window.calculate()
     assert window.result.lanes == 1
@@ -102,9 +102,11 @@ def test_generate_and_background_calculation(window, monkeypatch):
     window.generate_jobs()
     assert window.jobs == generate("mixed", 5100, 12, 0.8)
     window.start()
+    assert not any(menu.isEnabled() for menu in window.menus)
     deadline = monotonic() + 10
     while not window.centralWidget().isEnabled() and monotonic() < deadline:
         QTest.qWait(10)
     assert window.timer.isActive()
+    assert all(menu.isEnabled() for menu in window.menus)
     window.pause()
     assert window.result == simulate(window.jobs, 3)

@@ -1,4 +1,4 @@
-"""PySide6 controls and presentation. All model computations live outside Qt."""
+"""PySide6 main window. All model computations live outside Qt."""
 
 import os
 import sys
@@ -12,13 +12,11 @@ from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
-    QBoxLayout,
     QComboBox,
     QFileDialog,
     QFormLayout,
-    QFrame,
+    QGroupBox,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -42,42 +40,37 @@ from .metrics import measure
 from .model import Job, Result, clock, parse_time
 from .policies import POLICIES
 from .replay import Replay
-from .style import THEME
 
 NAMES = {
     "shared": "共享队列",
     "round_robin": "固定分流",
     "shortest_queue": "最短队列",
-    "least_workload": "最少工作量 · 已知时长",
+    "least_workload": "最少工作量",
     "baseline": "不停用",
     "simultaneous": "同时停用",
     "staggered": "错峰停用",
 }
-
-
-def label(text: str, role: str = "") -> QLabel:
-    widget = QLabel(text)
-    widget.setObjectName(role)
-    widget.setTextFormat(Qt.TextFormat.PlainText)
-    return widget
-
-
-def button(text: str, action: Callable, primary: bool = False) -> QPushButton:
-    widget = QPushButton(text)
-    if primary:
-        widget.setObjectName("primary")
-    widget.clicked.connect(action)
-    return widget
-
-
-def card(parent: QHBoxLayout | QVBoxLayout, horizontal: bool = False) -> QBoxLayout:
-    widget = QFrame()
-    widget.setObjectName("card")
-    parent.addWidget(widget)
-    layout = QHBoxLayout(widget) if horizontal else QVBoxLayout(widget)
-    layout.setContentsMargins(16, 12, 16, 12)
-    layout.setSpacing(10)
-    return layout
+TITLES = {
+    "recommend": "最少通道数",
+    "scenario": "停用方式",
+    "policy": "策略",
+    "lanes": "通道数",
+    "count": "行李件数",
+    "mean_wait": "平均等待",
+    "max_wait": "最长等待",
+    "finish": "最后完成",
+    "total_wait": "累计等待",
+    "knows_duration": "需预知时长",
+    "throughput": "吞吐量",
+    "outage_start": "停用起点",
+    "duration": "停用时长",
+    "gap": "错峰间隔",
+    **{
+        f"{key}_p{p}": f"{name} P{p}"
+        for key, name in (("wait", "等待"), ("latency", "到达至完成"))
+        for p in (50, 95, 99)
+    },
+}
 
 
 class Window(QMainWindow):
@@ -88,158 +81,140 @@ class Window(QMainWindow):
             fonts = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
             for name in ("msyh.ttc", "msyhbd.ttc"):
                 QFontDatabase.addApplicationFont(str(fonts / name))
-        self.setWindowTitle("BagSim   ·   机场行李安检排队仿真")
-        self.resize(1280, 850)
-        self.setStyleSheet(THEME)
+        self.setWindowTitle("机场行李安检排队仿真")
+        self.resize(1060, 680)
         self.timer = QTimer(self)
         self.timer.setInterval(40)
         self.timer.timeout.connect(self.advance)
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="simulation")
-        self.jobs = course()
+        self.jobs: list[Job] = []
         self.result: Result | None = None
+        self.replay: Replay | None = None
         self.rows: list[dict[str, object]] = []
+
+        self.build_menus()
         root = QWidget()
-        root.setObjectName("root")
         self.setCentralWidget(root)
-        page = QVBoxLayout(root)
-        page.setContentsMargins(22, 14, 22, 15)
-        page.setSpacing(12)
-        header = QHBoxLayout()
-        page.addLayout(header)
-        header.addWidget(label("BagSim   /  ", "brand"))
-        header.addWidget(label("安检调度实验室", "title"))
-        header.addStretch()
-        self.notice = label("", "sub")
-        header.addWidget(self.notice)
-        self.save_button = button("导出实验结果", self.save_result)
-        header.addWidget(self.save_button)
-        body = QHBoxLayout()
-        body.setSpacing(16)
-        page.addLayout(body, 1)
-        sidebar = QScrollArea()
-        sidebar.setWidgetResizable(True)
-        sidebar.setFixedWidth(292)
-        side_panel = QFrame()
-        side_panel.setObjectName("card")
-        sidebar.setWidget(side_panel)
-        body.addWidget(sidebar)
-        side = QVBoxLayout(side_panel)
-        side.setContentsMargins(16, 14, 16, 14)
-        side.setSpacing(9)
-        self.controls(side)
-        dashboard = QVBoxLayout()
-        dashboard.setSpacing(10)
-        body.addLayout(dashboard, 1)
-        metrics = QHBoxLayout()
-        self.values = []
-        for title in ["平均等待", "最长等待", "最后完成", "平均利用率", "已完成 / 总数"]:
-            tile = card(metrics)
-            tile.addWidget(label(title, "sub"))
-            value = label("—", "number")
-            tile.addWidget(value)
-            self.values.append(value)
-        dashboard.addLayout(metrics)
+        body = QHBoxLayout(root)
+        body.addLayout(self.build_settings())
         self.tabs = QTabWidget()
-        dashboard.addWidget(self.tabs, 1)
-        live = QWidget()
-        layout = QVBoxLayout(live)
-        self.timeline = Timeline()
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(self.timeline)
-        layout.addWidget(scroll)
-        self.detail = label("", "sub")
-        self.detail.setWordWrap(True)
-        layout.addWidget(self.detail)
-        self.queue = label("")
-        self.queue.setObjectName("queue")
-        self.queue.setWordWrap(True)
-        self.queue.setMinimumHeight(42)
-        layout.addWidget(self.queue)
-        self.tabs.addTab(live, "现场回放")
-        self.table = QTableWidget()
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setAlternatingRowColors(True)
-        self.table.verticalHeader().hide()
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.tabs.addTab(self.table, "实验对比")
-        playback = card(dashboard, True)
-        self.play = button("开始", self.start, True)
-        self.pause_button = button("暂停", self.pause)
-        self.reset_button = button("重置", self.reset)
-        self.time = label("", "time")
-        self.slider = QSlider(Qt.Orientation.Horizontal)
-        self.slider.setRange(0, 10000)
-        self.slider.valueChanged.connect(self.seek)
-        self.slider.sliderPressed.connect(self.pause)
-        self.speed = QComboBox()
-        self.speed.addItems(["0.5×", "1×", "2×", "4×", "8×"])
-        self.speed.setCurrentIndex(1)
-        for w in (
-            self.play,
-            self.pause_button,
-            self.reset_button,
-            self.time,
-            self.slider,
-            self.speed,
-        ):
-            playback.addWidget(w)
-        self.slider.setMinimumWidth(90)
+        self.tabs.addTab(self.build_replay(), "仿真过程")
+        self.tabs.addTab(self.build_table(), "对比结果")
+        body.addWidget(self.tabs, 1)
+
         self.lanes.textChanged.connect(self.invalidate)
         self.policy.currentIndexChanged.connect(self.policy_changed)
         self.mode.currentIndexChanged.connect(self.policy_changed)
         for entry in self.params:
             entry.textChanged.connect(self.invalidate)
+        self.set_jobs(course(), "规模样例")
         self.policy_changed()
         self.calculate()
 
-    def controls(self, side: QVBoxLayout) -> None:
-        side.addWidget(label("01    行李数据", "section"))
-        self.source = label("规模样例  ·  72 件", "time")
+    def build_menus(self) -> None:
+        file = self.menuBar().addMenu("文件(&F)")
+        file.addAction("导入行李表...", "Ctrl+O", self.import_csv)
+        file.addAction("保存行李表...", "Ctrl+S", self.save_data)
+        file.addSeparator()
+        file.addAction("打开小样例（5 件）", lambda: self.set_jobs(small(), "小样例"))
+        file.addAction("打开规模样例（72 件）", lambda: self.set_jobs(course(), "规模样例"))
+        file.addAction("随机生成...", self.generate_jobs)
+        file.addSeparator()
+        self.save_action = file.addAction("导出结果...", "Ctrl+E", self.save_result)
+        file.addSeparator()
+        file.addAction("退出", self.close)
+        tests = self.menuBar().addMenu("实验(&E)")
+        tests.addAction("比较各种策略", lambda: self.compare("policy"))
+        tests.addAction("比较 1 至 4 条通道", lambda: self.compare("capacity"))
+        tests.addAction("比较同时停用与错峰停用", lambda: self.compare("outage"))
+        self.menus = (file, tests)
+
+    def build_settings(self) -> QVBoxLayout:
+        side = QVBoxLayout()
+        self.source = QLabel()
+        self.source.setTextFormat(Qt.TextFormat.PlainText)
         self.source.setWordWrap(True)
-        side.addWidget(self.source)
-        presets = QHBoxLayout()
-        presets.addWidget(button("小样例", lambda: self.set_jobs(small(), "小样例")))
-        presets.addWidget(button("规模样例", lambda: self.set_jobs(course(), "规模样例")))
-        side.addLayout(presets)
-        data = QHBoxLayout()
-        data.addWidget(button("导入 CSV", self.import_csv))
-        data.addWidget(button("保存数据", self.save_data))
-        side.addLayout(data)
-        side.addWidget(button("生成随机负载", self.generate_jobs))
-        side.addSpacing(9)
-        side.addWidget(label("02    通道配置", "section"))
-        form = QFormLayout()
-        form.setSpacing(10)
         self.lanes = QLineEdit("3")
-        self.lanes.setPlaceholderText("1 – 64")
-        form.addRow("通道数", self.lanes)
         self.policy = QComboBox()
         for key in POLICIES:
             self.policy.addItem(NAMES.get(key, key), key)
-        form.addRow("调度", self.policy)
         self.mode = QComboBox()
         self.mode.addItems(["不停用", "同时停用", "错峰停用"])
-        form.addRow("停用", self.mode)
         self.params = [QLineEdit(t) for t in ("16", "6", "6")]
+        basic = QGroupBox("仿真设置")
+        form = QFormLayout(basic)
+        form.addRow("行李表", self.source)
+        form.addRow("通道数", self.lanes)
+        form.addRow("策略", self.policy)
+        outage = QGroupBox("计划停用")
+        form = QFormLayout(outage)
+        form.addRow("方式", self.mode)
         for name, entry in zip(("起点", "时长", "间隔"), self.params, strict=True):
             form.addRow(name, entry)
-        side.addLayout(form)
-        self.apply_button = button("计算并更新", lambda: self.calculate(), True)
-        side.addWidget(self.apply_button)
-        side.addSpacing(9)
-        side.addWidget(label("03    对照实验", "section"))
-        side.addWidget(button("相同通道数  ·  策略对比", lambda: self.compare("policy")))
-        side.addWidget(button("1 – 4 条  ·  通道推荐", lambda: self.compare("capacity")))
-        side.addWidget(button("同时与错峰  ·  停用对比", lambda: self.compare("outage")))
+        self.apply_button = QPushButton("运行")
+        self.apply_button.setShortcut("F5")
+        self.apply_button.clicked.connect(lambda: self.calculate())
+        for widget in (basic, outage, self.apply_button):
+            widget.setFixedWidth(210)
+            side.addWidget(widget)
         side.addStretch()
+        return side
+
+    def build_replay(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        self.stats = QLabel()
+        layout.addWidget(self.stats)
+        self.timeline = Timeline()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.timeline)
+        layout.addWidget(scroll, 1)
+        self.moment = QLabel()
+        layout.addWidget(self.moment)
+        self.queue = QLabel()
+        self.queue.setTextFormat(Qt.TextFormat.PlainText)
+        self.queue.setWordWrap(True)
+        layout.addWidget(self.queue)
+
+        playback = QHBoxLayout()
+        self.play = QPushButton("播放")
+        self.play.clicked.connect(self.start)
+        self.pause_button = QPushButton("暂停")
+        self.pause_button.clicked.connect(self.pause)
+        self.reset_button = QPushButton("重置")
+        self.reset_button.clicked.connect(self.reset)
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setRange(0, 10000)
+        self.slider.valueChanged.connect(self.seek)
+        self.slider.sliderPressed.connect(self.pause)
+        self.speed = QComboBox()
+        self.speed.addItems(["0.5 倍", "1 倍", "2 倍", "4 倍", "8 倍"])
+        self.speed.setCurrentIndex(1)
+        for widget in (self.play, self.pause_button, self.reset_button):
+            playback.addWidget(widget)
+        playback.addWidget(self.slider, 1)
+        playback.addWidget(QLabel("速度"))
+        playback.addWidget(self.speed)
+        layout.addLayout(playback)
+        return page
+
+    def build_table(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        self.table_note = QLabel("在“实验”菜单中选择一项对比。")
+        layout.addWidget(self.table_note)
+        self.table = QTableWidget()
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.verticalHeader().hide()
+        layout.addWidget(self.table)
+        return page
 
     def policy_changed(self) -> None:
         shared = self.policy.currentData() == "shared"
         self.mode.setEnabled(shared)
         if not shared:
             self.mode.setCurrentIndex(0)
-        # Keep parameters editable for the independent outage experiment.
         for entry in self.params:
             entry.setEnabled(shared)
         self.invalidate()
@@ -247,25 +222,21 @@ class Window(QMainWindow):
     def invalidate(self) -> None:
         self.pause()
         self.result = None
-        self.rows.clear()
-        self.table.clearContents()
-        self.table.setRowCount(0)
-        self.save_button.setEnabled(False)
-        self.notice.setText("配置已变更，请重新计算")
-        self.slider.setEnabled(False)
-        self.detail.clear()
-        self.timeline.replay = None
-        self.timeline.cache = None
         self.replay = None
-        self.timeline.hide()
-        self.queue.setText("点击「计算并更新」或「开始」运行新配置。")
-        self.time.setText("t  —")
-        for value in self.values:
-            value.setText("—")
+        self.rows = []
+        self.table.setRowCount(0)
+        self.table.setColumnCount(0)
+        self.table_note.setText("在“实验”菜单中选择一项对比。")
+        self.save_action.setEnabled(False)
+        self.slider.setEnabled(False)
+        self.timeline.load(None)
+        for text in (self.stats, self.moment, self.queue):
+            text.clear()
+        self.statusBar().showMessage("参数已修改，尚未运行")
 
     def set_jobs(self, jobs: list[Job], name: str) -> None:
         self.jobs = jobs
-        self.source.setText(f"{name}  ·  {len(jobs)} 件")
+        self.source.setText(f"{name}，{len(jobs)} 件")
         self.invalidate()
 
     def generate_jobs(self) -> None:
@@ -273,22 +244,27 @@ class Window(QMainWindow):
         if dialog.exec():
             self.set_jobs(dialog.jobs(), dialog.profile.currentText())
 
+    def set_busy(self, busy: bool) -> None:
+        self.centralWidget().setEnabled(not busy)
+        for menu in self.menus:
+            menu.setEnabled(not busy)
+
     def execute(self, work: Callable, done: Callable) -> None:
         """Keep long experiments off the event loop. Only the GUI thread touches Qt."""
         if len(self.jobs) < 5000:
             done(work())
             return
-        self.centralWidget().setEnabled(False)
-        self.notice.setText("正在计算，请稍候…")
+        self.set_busy(True)
+        self.statusBar().showMessage("正在计算...")
         pending = self.executor.submit(work)
 
         def poll() -> None:
             if not pending.done():
                 QTimer.singleShot(40, self, poll)
                 return
-            self.centralWidget().setEnabled(True)
+            self.set_busy(False)
             if exc := pending.exception():
-                self.notice.setText("计算未完成")
+                self.statusBar().showMessage("计算失败")
                 self.error(exc)
             else:
                 done(pending.result())
@@ -296,10 +272,10 @@ class Window(QMainWindow):
         poll()
 
     def error(self, exc: Exception) -> None:
-        QMessageBox.warning(self, "请检查输入", str(exc))
+        QMessageBox.warning(self, "输入有误", str(exc))
 
     def import_csv(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "导入行李表", "", "CSV (*.csv)")
+        path, _ = QFileDialog.getOpenFileName(self, "导入行李表", "", "CSV 文件 (*.csv)")
         if path:
             try:
                 self.set_jobs(read_jobs(path), Path(path).name)
@@ -307,15 +283,16 @@ class Window(QMainWindow):
                 self.error(exc)
 
     def save_data(self) -> None:
-        path, _ = QFileDialog.getSaveFileName(self, "保存输入", "bags.csv", "CSV (*.csv)")
+        path, _ = QFileDialog.getSaveFileName(self, "保存行李表", "bags.csv", "CSV 文件 (*.csv)")
         if path:
             try:
                 save_jobs(Path(path), self.jobs)
+                self.statusBar().showMessage(f"行李表已保存到 {path}")
             except OSError as exc:
                 self.error(exc)
 
     def save_result(self) -> None:
-        path = QFileDialog.getExistingDirectory(self, "选择结果目录")
+        path = QFileDialog.getExistingDirectory(self, "选择导出文件夹")
         if path:
             try:
                 directory = Path(path)
@@ -323,7 +300,7 @@ class Window(QMainWindow):
                     export(directory, self.result)
                 if self.rows:
                     write_table(directory / "comparison.csv", self.rows)
-                self.notice.setText("已导出至 " + directory.name)
+                self.statusBar().showMessage(f"结果已导出到 {path}")
             except OSError as exc:
                 self.error(exc)
 
@@ -356,30 +333,19 @@ class Window(QMainWindow):
     def display(self, result: Result, autoplay: bool) -> None:
         self.result = result
         self.replay = Replay(result)
-        lanes = result.lanes
         stats = measure(result)
-        self.detail.setText(
-            f"全程统计     等待 P95   {clock(stats.wait_p95)}     /     等待 P99   {clock(stats.wait_p99)}"
-            f"     /     端到端 P95   {clock(stats.latency_p95)}     /     吞吐量   {stats.throughput:.3f} 件 / 时间单位"
+        self.stats.setText(
+            f"平均等待 {stats.mean_wait:.2f}，最长等待 {clock(stats.max_wait)}，"
+            f"最后完成时刻 {clock(stats.finish)}，"
+            f"平均利用率 {sum(stats.utilization) / result.lanes:.1%}"
         )
-        for field, value in zip(
-            self.values[:4],
-            [
-                f"{stats.mean_wait:.2f}",
-                clock(stats.max_wait),
-                clock(stats.finish),
-                f"{sum(stats.utilization) / lanes:.1%}",
-            ],
-            strict=True,
-        ):
-            field.setText(value)
         self.timeline.load(self.replay)
-        self.timeline.show()
         self.tabs.setCurrentIndex(0)
         self.slider.setEnabled(True)
-        self.save_button.setEnabled(True)
-        self.notice.setText(
-            f"{self.policy.currentText()}   /   {lanes} 条通道   /   {self.mode.currentText()}"
+        self.save_action.setEnabled(True)
+        self.statusBar().showMessage(
+            f"运行完成：{self.policy.currentText()}，{result.lanes} 条通道，"
+            f"{self.mode.currentText()}"
         )
         self.reset()
         if autoplay:
@@ -414,22 +380,20 @@ class Window(QMainWindow):
         self.seek(0)
 
     def seek(self, value: int) -> None:
-        if self.result is None:
+        if self.result is None or self.replay is None:
             return
         now = self.result.finish * Fraction(value, 10000)
         sample = self.result.at(now)
         states, preview = self.replay.frame(now)
         self.timeline.seek(now, states)
-        self.time.setText(f"t   {float(now):.2f}")
-        self.values[-1].setText(f"{sample.completed} / {len(self.jobs)}")
-        shared = self.result.policy == "shared"
-        names = [r.job.id if shared else f"{r.job.id} → {r.lane}号" for r in preview]
-        tail = "  …" if sample.waiting > len(names) else ""
-        self.queue.setText(
-            f"等待   {sample.waiting} 件     /     在办   {sample.busy} 件       "
-            + ("   ·   ".join(names) if names else "当前无排队行李")
-            + tail
+        self.moment.setText(
+            f"时刻 {float(now):.2f}：等待 {sample.waiting} 件，正在检查 {sample.busy} 件，"
+            f"已完成 {sample.completed} / {len(self.jobs)} 件"
         )
+        shared = self.result.policy == "shared"
+        names = [r.job.id if shared else f"{r.job.id}（通道 {r.lane}）" for r in preview]
+        tail = " 等" if sample.waiting > len(names) else ""
+        self.queue.setText("排队行李：" + ("、".join(names) + tail if names else "无"))
 
     def compare(self, kind: str) -> None:
         self.pause()
@@ -438,47 +402,27 @@ class Window(QMainWindow):
             lanes = self.count()
             self.execute(
                 lambda: comparison_rows(kind, self.jobs, lanes, params),
-                lambda rows: self.show_comparison(rows, kind),
+                lambda rows: self.show_comparison(rows, kind, lanes),
             )
         except ValueError as exc:
             self.error(exc)
 
-    def show_comparison(self, rows: list[dict[str, object]], kind: str) -> None:
-        note = {
-            "policy": "同一输入与通道数   /   不停用",
-            "capacity": "平均等待 ≤ 2 的最少通道数   /   不停用",
-            "outage": "共享队列   /   等长窗口",
-        }[kind]
+    def show_comparison(self, rows: list[dict[str, object]], kind: str, lanes: int) -> None:
         self.rows = rows
-        titles = {
-            "recommend": "推荐通道数",
-            "scenario": "方案",
-            "policy": "策略",
-            "lanes": "通道",
-            "count": "行李",
-            "mean_wait": "平均等待",
-            "max_wait": "最长等待",
-            "finish": "完成时刻",
-            "total_wait": "累计等待",
-            "knows_duration": "预知时长",
-            "throughput": "吞吐量",
-            "outage_start": "停用起点",
-            "duration": "时长",
-            "gap": "间隔",
-            **{
-                f"{key}_p{p}": f"{name} P{p}"
-                for key, name in (("wait", "等待"), ("latency", "端到端"))
-                for p in (50, 95, 99)
-            },
-        }
+        self.table_note.setText(
+            {
+                "policy": f"同一行李表，{lanes} 条通道，不停用。",
+                "capacity": "不停用。最少通道数指平均等待不超过 2 所需的最少通道。",
+                "outage": f"共享队列，{lanes} 条通道，各通道停用时长相同。",
+            }[kind]
+        )
         keys = list(dict.fromkeys(k for row in rows for k in row))
         self.table.setColumnCount(len(keys))
         self.table.setRowCount(len(rows))
         self.table.setHorizontalHeaderLabels(
-            [titles.get(k, k.replace("util_", "利用率 ")) for k in keys]
+            [TITLES.get(k, k.replace("util_", "利用率 ")) for k in keys]
         )
         for i, row in enumerate(rows):
-            self.table.setRowHeight(i, 42)
             for j, key in enumerate(keys):
                 value = row.get(key, "")
                 if isinstance(value, bool):
@@ -492,13 +436,19 @@ class Window(QMainWindow):
                 item = QTableWidgetItem(text)
                 item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 self.table.setItem(i, j, item)
-        self.notice.setText(note)
+        # The native style pads cells more than its size hint says, which cuts off names.
+        self.table.resizeColumnsToContents()
+        for j in range(len(keys)):
+            self.table.setColumnWidth(j, self.table.columnWidth(j) + 16)
         self.tabs.setCurrentIndex(1)
-        self.save_button.setEnabled(True)
+        self.save_action.setEnabled(True)
+        self.statusBar().showMessage(f"对比完成，共 {len(rows)} 组")
 
 
 def main() -> None:
     app = QApplication(sys.argv[:1])
+    # The charts have a white background, so keep the window light in dark mode too.
+    app.styleHints().setColorScheme(Qt.ColorScheme.Light)
     window = Window()
     window.show()
     app.exec()

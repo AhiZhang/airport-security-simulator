@@ -1,41 +1,50 @@
-"""Cached Qt timeline with a lightweight, independently movable playhead."""
+"""Queue-length plot and lane Gantt chart. The static part is cached between frames."""
 
 from bisect import bisect_right
+from math import ceil
 from operator import attrgetter
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPaintEvent, QPen, QPixmap
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPaintEvent,
+    QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import QToolTip, QWidget
 
-from .model import Time, clock
+from .model import Service, Time, clock
 from .replay import LaneState, Replay
 
-INK = "#172d49"
-MUTED = "#657a91"
-GREEN = "#007d76"
-AMBER = "#c8661f"
-COLORS = ("#14887e", "#4d70c9", "#6370a7", "#358bab")
-LEFT, TOP, ROW = 157, 217, 48
+INK = QColor("#222222")
+GRAY = QColor("#666666")
+GRID = QColor("#dcdce2")
+BAR, BAR_EDGE = QColor("#bcd5eb"), QColor("#4a7fb0")
+NOW, NOW_EDGE = QColor("#f5cf9f"), QColor("#b9772a")
+LINE = QColor("#1f5f99")
+CURSOR = QColor("#c0392b")
+LEFT, RIGHT, TOP = 124, 24, 34
+GAP = 66  # between the two plots: tick labels and the second title
+BOTTOM = 50
+MIN_ROW, MAX_ROW, MIN_QUEUE = 40, 60, 110
+
+ALIGN_RIGHT = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+ALIGN_LEFT = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+CENTER = Qt.AlignmentFlag.AlignCenter
 
 
-def label(
-    p: QPainter,
-    x: float,
-    y: float,
-    text: str,
-    color: str = INK,
-    size: int = 13,
-    bold: bool = False,
-    width: float = 0,
-) -> None:
-    font = p.font()
-    font.setPixelSize(size)
-    font.setBold(bold)
-    p.setFont(font)
-    p.setPen(QColor(color))
-    if width:
-        text = p.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, int(width))
-    p.drawText(QPointF(x, y), text)
+def tick_step(limit: float, count: int) -> int:
+    """Smallest 1/2/5 step that needs at most count intervals."""
+    base = 1
+    while True:
+        for factor in (1, 2, 5):
+            if limit / (base * factor) <= count:
+                return base * factor
+        base *= 10
 
 
 class Timeline(QWidget):
@@ -47,131 +56,202 @@ class Timeline(QWidget):
         self.states: list[LaneState] = []
         self.cache: QPixmap | None = None
 
-    def load(self, replay: Replay) -> None:
+    def load(self, replay: Replay | None) -> None:
         self.replay = replay
+        self.states = []
         self.cache = None
-        self.setMinimumHeight(TOP + ROW * replay.result.lanes + 26)
+        lanes = replay.result.lanes if replay else 1
+        self.setMinimumHeight(TOP + MIN_QUEUE + GAP + MIN_ROW * lanes + BOTTOM)
         self.update()
 
     def seek(self, now: Time, states: list[LaneState]) -> None:
         self.now, self.states = now, states
         self.update()
 
-    def x(self, time: Time) -> float:
+    # Geometry. The queue plot takes whatever height the lanes leave over.
+    @property
+    def row(self) -> float:
         assert self.replay
-        return LEFT + float(time / (self.replay.result.finish or 1)) * (self.width() - LEFT - 32)
+        spare = self.height() - TOP - MIN_QUEUE - GAP - BOTTOM
+        return max(MIN_ROW, min(MAX_ROW, spare / self.replay.result.lanes))
+
+    @property
+    def lanes_top(self) -> float:
+        assert self.replay
+        return self.height() - BOTTOM - self.row * self.replay.result.lanes
+
+    @property
+    def right(self) -> float:
+        return self.width() - RIGHT
+
+    def x(self, time: Time | float) -> float:
+        assert self.replay
+        return LEFT + float(time / (self.replay.result.finish or 1)) * (self.right - LEFT)
+
+    def bar(self, lane: int, start: Time, end: Time) -> QRectF:
+        height = self.row * 0.62
+        y = self.lanes_top + (lane - 1) * self.row + (self.row - height) / 2
+        left = self.x(start)
+        return QRectF(left, y, self.x(end) - left, height)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self.replay is None:
             return
-        x, y = event.position().toTuple()
-        index = int((y - TOP) // ROW)
-        if 0 <= index < len(self.replay.lanes) and (y - TOP) % ROW < 28 and x >= LEFT:
+        point = event.position()
+        index = int((point.y() - self.lanes_top) // self.row)
+        if 0 <= index < len(self.replay.lanes) and point.x() >= LEFT:
             lane = self.replay.lanes[index]
-            time = (x - LEFT) / (self.width() - LEFT - 32) * float(self.replay.result.finish)
+            finish = float(self.replay.result.finish)
+            time = (point.x() - LEFT) / (self.right - LEFT) * finish
             pos = bisect_right(lane, time, key=attrgetter("start"))
             if pos and time < lane[pos - 1].finish:
                 r = lane[pos - 1]
-                QToolTip.showText(
-                    event.globalPosition().toPoint(),
-                    f"通道 {r.lane}    {r.job.id}\n到达 {clock(r.job.arrival)}    等待 {clock(r.wait)}"
-                    f"\n服务 [{clock(r.start)}, {clock(r.finish)})",
-                    self,
-                )
-                return
+                if self.bar(r.lane, r.start, r.finish).contains(point):
+                    QToolTip.showText(
+                        event.globalPosition().toPoint(),
+                        f"{r.job.id}（通道 {r.lane}）\n到达 {clock(r.job.arrival)}，"
+                        f"等待 {clock(r.wait)}\n检查 {clock(r.start)} 至 {clock(r.finish)}",
+                        self,
+                    )
+                    return
         QToolTip.hideText()
 
-    def draw_base(self, p: QPainter) -> None:
+    def text(self, p: QPainter, rect: QRectF, text: str, align=CENTER, color=INK) -> None:
+        p.setPen(color)
+        p.drawText(
+            rect,
+            align,
+            p.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, int(rect.width()) + 1),
+        )
+
+    def draw_service(self, p: QPainter, r: Service, fill: QColor, edge: QColor) -> None:
+        rect = self.bar(r.lane, r.start, r.finish)
+        if rect.width() < 3:  # outlines would hide the fill of very short bars
+            rect.setWidth(max(0.8, rect.width()))
+            p.fillRect(rect, edge)
+            return
+        p.setPen(QPen(edge, 1))
+        p.setBrush(fill)
+        p.drawRect(rect)
+        if p.fontMetrics().horizontalAdvance(r.job.id) + 4 <= rect.width():
+            self.text(p, rect, r.job.id)
+
+    def draw_axis(self, p: QPainter, top: float, bottom: float) -> None:
+        assert self.replay
+        finish = float(self.replay.result.finish or 1)
+        step = tick_step(finish, max(2, int((self.right - LEFT) / 60)))
+        for t in range(0, int(finish) + 1, step):
+            x = self.x(t)
+            p.setPen(QPen(GRID, 1))
+            p.drawLine(QPointF(x, top), QPointF(x, bottom))
+            self.text(p, QRectF(x - 40, bottom + 4, 80, 18), str(t))
+        p.setPen(QPen(INK, 1))
+        p.drawLine(QPointF(LEFT, bottom), QPointF(self.right, bottom))
+
+    def draw_queue(self, p: QPainter) -> None:
+        assert self.replay
+        samples = self.replay.result.samples
+        bottom = self.lanes_top - GAP
+        self.text(p, QRectF(LEFT, 6, 300, 20), "等待队列长度（件）", ALIGN_LEFT)
+        peak = max((s.waiting for s in samples), default=0) or 1
+        step = tick_step(peak, 5)
+        limit = ceil(peak / step) * step
+        scale = (bottom - TOP) / limit
+        self.draw_axis(p, TOP, bottom)
+        for value in range(0, limit + 1, step):
+            y = bottom - value * scale
+            if value:
+                p.setPen(QPen(GRID, 1))
+                p.drawLine(QPointF(LEFT, y), QPointF(self.right, y))
+            self.text(p, QRectF(LEFT - 70, y - 9, 62, 18), str(value), ALIGN_RIGHT)
+        path = QPainterPath(QPointF(LEFT, bottom))
+        previous = bottom
+        for s in samples:
+            x = self.x(s.time)
+            path.lineTo(x, previous)
+            previous = bottom - s.waiting * scale
+            path.lineTo(x, previous)
+        p.setPen(QPen(LINE, 1.5))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(path)
+
+    def draw_legend(self, p: QPainter, y: float) -> None:
+        assert self.replay
+        items = [("正在检查", QBrush(NOW), NOW_EDGE)]
+        if self.replay.result.outages:
+            items.append(("计划停用", QBrush(GRAY, Qt.BrushStyle.BDiagPattern), GRAY))
+        x = self.right
+        for name, brush, edge in items:
+            width = p.fontMetrics().horizontalAdvance(name) + 2
+            x -= width
+            self.text(p, QRectF(x, y, width, 20), name, ALIGN_LEFT)
+            x -= 26
+            p.setPen(QPen(edge, 1))
+            p.setBrush(brush)
+            p.drawRect(QRectF(x, y + 5, 20, 10))
+            x -= 16
+
+    def draw_lanes(self, p: QPainter) -> None:
         assert self.replay
         run = self.replay.result
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        label(p, 18, 25, "等待队长", size=15, bold=True)
-        peak = max((s.waiting for s in run.samples), default=0)
-        label(p, 18, 53, f"峰值   {peak}", MUTED)
-        label(p, 18, 76, f"事件时刻   {len(run.samples)}", MUTED)
-        label(p, 18, 187, "通道时间线", size=15, bold=True)
-        label(p, LEFT, 187, "服务区间   /   橙色为计划停用   /   竖线为当前时刻", MUTED, 12)
-        for i in range(6):
-            t = float(run.finish or 1) * i / 5
-            x = self.x(t)
-            p.setPen(QPen(QColor("#e5ecf3"), 1))
-            p.drawLine(QPointF(x, 18), QPointF(x, 132))
-            p.drawLine(QPointF(x, TOP - 10), QPointF(x, TOP + run.lanes * ROW - 6))
-            label(p, x - 8, 150, f"{t:.4g}", MUTED, 11)
-        for i in (0, 1, 2):
-            y = 132 - i * 52
-            p.setPen(QColor("#e5ecf3"))
-            p.drawLine(QPointF(LEFT, y), QPointF(self.width() - 32, y))
-            if i != 1 or (peak or 1) % 2 == 0:
-                label(p, LEFT - 36, y + 3, str(i * (peak or 1) // 2), MUTED, 11)
-        line = QPainterPath(QPointF(LEFT, 132))
-        previous = 132.0
-        for s in run.samples:
-            x = self.x(s.time)
-            line.lineTo(x, previous)
-            previous = 132 - 104 * s.waiting / (peak or 1)
-            line.lineTo(x, previous)
-        line.lineTo(self.width() - 32, 132)
-        p.fillPath(line, QColor("#d9f1ee"))
-        p.setPen(QPen(QColor(GREEN), 2))
-        p.drawPath(line)
-        for i, lane in enumerate(self.replay.lanes):
-            y = TOP + i * ROW
-            p.fillRect(QRectF(LEFT, y, self.width() - LEFT - 32, 28), QColor("#f0f4f8"))
+        top, bottom = self.lanes_top, self.height() - BOTTOM
+        self.text(p, QRectF(LEFT, top - 28, 300, 20), "通道工作时间", ALIGN_LEFT)
+        self.draw_legend(p, top - 28)
+        self.draw_axis(p, top, bottom)
+        self.text(p, QRectF(LEFT, bottom + 24, self.right - LEFT, 20), "时刻（时间单位）")
+        frames = [
+            self.bar(o.window.lane, o.window.start, min(o.window.end, run.finish)).adjusted(
+                0, -4, 0, 4
+            )
+            for o in run.outages
+            if o.window.start < run.finish
+        ]
+        # Hatching stays visible only where the lane is really idle. The frame shows the plan.
+        for frame in frames:
+            p.fillRect(frame, QBrush(GRAY, Qt.BrushStyle.BDiagPattern))
+        for lane in self.replay.lanes:
             for r in lane:
-                x = self.x(r.start)
-                width = self.x(r.finish) - x
-                p.fillRect(QRectF(x, y, max(0.8, width - 1), 28), QColor(COLORS[i % len(COLORS)]))
-                if width >= 40:
-                    label(p, x + 4, y + 19, r.job.id, "white", 11, True, width - 7)
-        for o in run.outages:
-            w = o.window
-            if w.start >= run.finish:
-                continue
-            left, right = self.x(w.start), self.x(min(w.end, run.finish))
-            y = TOP + (w.lane - 1) * ROW
-            if o.idle_start is not None and o.idle_start < run.finish:
-                x = self.x(o.idle_start)
-                p.fillRect(QRectF(x, y, right - x, 28), QColor("#ffe0bf"))
-            p.setPen(QPen(QColor(AMBER), 2))
-            p.drawRect(QRectF(left, y - 2, right - left, 32))
+                self.draw_service(p, r, BAR, BAR_EDGE)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(GRAY, 1, Qt.PenStyle.DashLine))
+        for frame in frames:
+            p.drawRect(frame)
+
+    def draw_state(self, p: QPainter, lane: int, state: LaneState) -> None:
+        y = self.lanes_top + (lane - 1) * self.row + self.row / 2
+        if state.active:
+            status = ("续做 " if state.blocked else "检查 ") + state.active.job.id
+            self.draw_service(p, state.active, NOW, NOW_EDGE)
+        else:
+            status = "停用" if state.blocked else "空闲"
+        self.text(p, QRectF(4, y - 18, LEFT - 14, 18), f"通道 {lane}", ALIGN_RIGHT)
+        self.text(p, QRectF(4, y, LEFT - 14, 18), status, ALIGN_RIGHT, GRAY)
+
+    def base(self) -> QPixmap:
+        """Render at the screen's pixel ratio, so text stays sharp on scaled displays."""
+        ratio = self.devicePixelRatioF()
+        size = self.size() * ratio
+        if self.cache is None or self.cache.size() != size:
+            self.cache = QPixmap(size)
+            self.cache.setDevicePixelRatio(ratio)
+            self.cache.fill(QColor("white"))
+            with QPainter(self.cache) as p:
+                p.setFont(self.font())
+                p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+                self.draw_queue(p)
+                self.draw_lanes(p)
+        return self.cache
 
     def paintEvent(self, event: QPaintEvent) -> None:
-        if not self.replay:
-            return
-        if self.cache is None or self.cache.size() != self.size():
-            self.cache = QPixmap(self.size())
-            self.cache.fill(QColor("white"))
-            with QPainter(self.cache) as painter:
-                self.draw_base(painter)
         with QPainter(self) as p:
-            p.drawPixmap(0, 0, self.cache)
-            for i, state in enumerate(self.states):
-                y = TOP + i * ROW
-                active = state.active
-                status = (
-                    "续做"
-                    if state.blocked and active
-                    else "工作"
-                    if active
-                    else "停用"
-                    if state.blocked
-                    else "空闲"
-                )
-                color = AMBER if state.blocked else GREEN if active else MUTED
-                label(
-                    p,
-                    18,
-                    y + 10,
-                    f"{i + 1:02}    {status}   {active.job.id if active else ''}",
-                    color,
-                    13,
-                    True,
-                    131,
-                )
-                if active:
-                    label(p, 18, y + 28, f"结束于 {clock(active.finish)}", MUTED, 11, width=124)
+            if self.replay is None:
+                p.fillRect(self.rect(), QColor("white"))
+                self.text(p, QRectF(self.rect()), "参数已修改，请点击“运行”", color=GRAY)
+                return
+            p.drawPixmap(0, 0, self.base())
+            for lane, state in enumerate(self.states, 1):
+                self.draw_state(p, lane, state)
             x = self.x(self.now)
-            p.setPen(QPen(QColor(INK), 1.7))
-            p.drawLine(QPointF(x, 18), QPointF(x, 132))
-            p.drawLine(QPointF(x, TOP - 7), QPointF(x, TOP + ROW * len(self.states) - 12))
+            p.setPen(QPen(CURSOR, 1))
+            p.drawLine(QPointF(x, TOP), QPointF(x, self.lanes_top - GAP))
+            p.drawLine(QPointF(x, self.lanes_top), QPointF(x, self.height() - BOTTOM))
