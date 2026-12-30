@@ -101,12 +101,20 @@ def test_generate_and_background_calculation(window, monkeypatch):
     monkeypatch.setattr(GeneratorDialog, "exec", configure)
     window.generate_jobs()
     assert window.jobs == generate("mixed", 5100, 12, 0.8)
+    # Record each switch, since a fast machine may finish before start() returns.
+    menu_states = []
+    set_busy = window.set_busy
+
+    def record(busy):
+        set_busy(busy)
+        menu_states.append([menu.isEnabled() for menu in window.menus])
+
+    monkeypatch.setattr(window, "set_busy", record)
     window.start()
-    assert not any(menu.isEnabled() for menu in window.menus)
     deadline = monotonic() + 10
     while not window.centralWidget().isEnabled() and monotonic() < deadline:
         QTest.qWait(10)
     assert window.timer.isActive()
-    assert all(menu.isEnabled() for menu in window.menus)
+    assert menu_states == [[False, False], [True, True]]
     window.pause()
     assert window.result == simulate(window.jobs, 3)
